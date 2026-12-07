@@ -24,6 +24,9 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+/// 1px transparent gutter around packed atlas tiles to prevent bilinear
+/// filtering from bleeding texels across neighboring tiles.
+const PACKED_TILE_PADDING: i32 = 1;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -154,7 +157,7 @@ impl AtlasBackend for MetalAtlasTextures {
         let texture = self
             .texture(tile.texture_id)
             .context("looking up allocated atlas texture")?;
-        texture.upload(tile.bounds.origin, &upload)?;
+        texture.upload(tile.bounds.origin, tile.padding, &upload)?;
         Ok(tile)
     }
 
@@ -401,15 +404,28 @@ impl MetalAtlasTexture {
         if !self.dedicated && self.allocated_tiles >= MAX_PACKED_TILES_PER_TEXTURE {
             return None;
         }
-        let allocation = self.allocator.allocate(size_to_etagere(size))?;
+        let padding = if self.dedicated {
+            0
+        } else {
+            PACKED_TILE_PADDING
+        };
+        let padded_size = Size {
+            width: DevicePixels(size.width.0 + padding * 2),
+            height: DevicePixels(size.height.0 + padding * 2),
+        };
+        let allocation = self.allocator.allocate(size_to_etagere(padded_size))?;
+        let alloc_origin = point_from_etagere(allocation.rectangle.min);
         let tile = AtlasTile {
             texture_id: self.id,
             tile_id: allocation.id.into(),
             bounds: Bounds {
-                origin: point_from_etagere(allocation.rectangle.min),
+                origin: Point {
+                    x: DevicePixels(alloc_origin.x.0 + padding),
+                    y: DevicePixels(alloc_origin.y.0 + padding),
+                },
                 size,
             },
-            padding: 0,
+            padding: padding as u32,
         };
         self.live_atlas_keys += 1;
         self.allocated_tiles += 1;
@@ -421,43 +437,81 @@ impl MetalAtlasTexture {
         self.allocated_tiles -= 1;
     }
 
-    fn upload(&self, origin: Point<DevicePixels>, upload: &AtlasUpload<'_>) -> Result<()> {
+    fn upload(
+        &self,
+        origin: Point<DevicePixels>,
+        padding: u32,
+        upload: &AtlasUpload<'_>,
+    ) -> Result<()> {
         ensure!(
             self.id.kind == upload.kind,
             "atlas upload kind does not match texture"
         );
+        let pad = padding as i32;
+        let upload_origin = Point {
+            x: DevicePixels(origin.x.0 - pad),
+            y: DevicePixels(origin.y.0 - pad),
+        };
+        let upload_width = upload.size.width.0 as usize + 2 * padding as usize;
+        let upload_height = upload.size.height.0 as usize + 2 * padding as usize;
         ensure!(
-            origin.x.0 >= 0
-                && origin.y.0 >= 0
-                && (origin.x.0 as usize)
-                    .checked_add(upload.size.width.0 as usize)
+            upload_origin.x.0 >= 0
+                && upload_origin.y.0 >= 0
+                && (upload_origin.x.0 as usize)
+                    .checked_add(upload_width)
                     .is_some_and(|end| end <= self.metal_texture.width())
-                && (origin.y.0 as usize)
-                    .checked_add(upload.size.height.0 as usize)
+                && (upload_origin.y.0 as usize)
+                    .checked_add(upload_height)
                     .is_some_and(|end| end <= self.metal_texture.height()),
             "atlas upload is outside texture bounds"
         );
         let region = MTLRegion {
             origin: MTLOrigin {
-                x: origin.x.0 as usize,
-                y: origin.y.0 as usize,
+                x: upload_origin.x.0 as usize,
+                y: upload_origin.y.0 as usize,
                 z: 0,
             },
             size: MTLSize {
-                width: upload.size.width.0 as usize,
-                height: upload.size.height.0 as usize,
+                width: upload_width,
+                height: upload_height,
                 depth: 1,
             },
         };
-        // SAFETY: Validated bytes cover every row of the checked region in this CPU-accessible texture.
-        // The borrowed bytes remain live for the copy; GPU ordering is a separate caller requirement.
+        if padding == 0 {
+            // SAFETY: Validated bytes cover every row of the checked region in this CPU-accessible texture.
+            // The borrowed bytes remain live for the copy; GPU ordering is a separate caller requirement.
+            unsafe {
+                self.metal_texture
+                    .replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                        region,
+                        0,
+                        NonNull::from(upload.bytes).cast(),
+                        upload.bytes_per_row,
+                    );
+            }
+            return Ok(());
+        }
+        let bpp = match upload.kind {
+            AtlasTextureKind::Monochrome => 1,
+            AtlasTextureKind::Polychrome => 4,
+            AtlasTextureKind::Subpixel => unreachable!(),
+        };
+        let padded = pad_tile_bytes(
+            upload.size.width.0 as usize,
+            upload.size.height.0 as usize,
+            bpp,
+            padding as usize,
+            upload.bytes,
+        );
+        let padded_bytes_per_row = upload_width * bpp;
+        // SAFETY: `padded` covers every row of `region` with `padded_bytes_per_row` stride.
         unsafe {
             self.metal_texture
                 .replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                     region,
                     0,
-                    NonNull::from(upload.bytes).cast(),
-                    upload.bytes_per_row,
+                    NonNull::from(padded.as_slice()).cast(),
+                    padded_bytes_per_row,
                 );
         }
         Ok(())
@@ -508,6 +562,27 @@ impl<'a> AtlasUpload<'a> {
             bytes_per_row,
         })
     }
+}
+
+fn pad_tile_bytes(
+    width: usize,
+    height: usize,
+    bytes_per_pixel: usize,
+    padding: usize,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let row_bytes = width * bytes_per_pixel;
+    let padded_width = width + 2 * padding;
+    let padded_height = height + 2 * padding;
+    let padded_row_bytes = padded_width * bytes_per_pixel;
+    let mut padded = vec![0u8; padded_row_bytes * padded_height];
+    for row in 0..height {
+        let src_start = row * row_bytes;
+        let dst_start = (row + padding) * padded_row_bytes + padding * bytes_per_pixel;
+        padded[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&bytes[src_start..src_start + row_bytes]);
+    }
+    padded
 }
 
 fn size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
@@ -949,5 +1024,52 @@ mod tests {
             })
             .expect("inserting atlas tile")
             .expect("retrieving inserted atlas tile")
+    }
+
+    #[test]
+    fn test_packed_tiles_have_one_pixel_gutter_and_dedicated_tiles_do_not() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let small = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let tile_a = insert_tile(&atlas, make_image_key(10, 0), small);
+        let tile_b = insert_tile(&atlas, make_image_key(11, 0), small);
+
+        assert_eq!(tile_a.padding, 1);
+        assert_eq!(tile_b.padding, 1);
+        assert_eq!(tile_a.texture_id, tile_b.texture_id);
+        assert!(tile_a.bounds.origin.x.0 >= 1 && tile_a.bounds.origin.y.0 >= 1);
+        let x_gap = (tile_b.bounds.left().0 - tile_a.bounds.right().0)
+            .max(tile_a.bounds.left().0 - tile_b.bounds.right().0);
+        let y_gap = (tile_b.bounds.top().0 - tile_a.bounds.bottom().0)
+            .max(tile_a.bounds.top().0 - tile_b.bounds.bottom().0);
+        assert!(x_gap >= 2 || y_gap >= 2);
+
+        let large = Size {
+            width: DevicePixels(600),
+            height: DevicePixels(600),
+        };
+        let dedicated_tile = insert_tile(&atlas, make_image_key(12, 0), large);
+        assert_eq!(dedicated_tile.padding, 0);
+        assert_eq!(dedicated_tile.bounds.origin, Point::default());
+    }
+
+    #[test]
+    fn test_pad_tile_bytes_zeroes_border() {
+        let src = [1u8, 2, 3, 4];
+        let padded = pad_tile_bytes(2, 2, 1, 1, &src);
+        assert_eq!(
+            padded,
+            vec![
+                0, 0, 0, 0, // top gutter
+                0, 1, 2, 0, // row 0
+                0, 3, 4, 0, // row 1
+                0, 0, 0, 0, // bottom gutter
+            ]
+        );
     }
 }

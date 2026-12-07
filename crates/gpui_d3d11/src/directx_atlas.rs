@@ -28,6 +28,9 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+/// 1px transparent gutter around packed atlas tiles to prevent bilinear
+/// filtering from bleeding texels across neighboring tiles.
+const PACKED_TILE_PADDING: i32 = 1;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -144,7 +147,7 @@ impl AtlasBackend for DirectXAtlasTextures {
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        texture.upload(&self.device_context, tile.bounds, tile.padding, bytes);
         Ok(tile)
     }
 
@@ -325,15 +328,28 @@ impl DirectXAtlasTexture {
         if !self.dedicated && self.live_atlas_keys >= MAX_PACKED_TILES_PER_TEXTURE {
             return None;
         }
-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
+        let padding = if self.dedicated {
+            0
+        } else {
+            PACKED_TILE_PADDING
+        };
+        let padded_size = Size {
+            width: DevicePixels(size.width.0 + padding * 2),
+            height: DevicePixels(size.height.0 + padding * 2),
+        };
+        let allocation = self.allocator.allocate(device_size_to_etagere(padded_size))?;
+        let alloc_origin = etagere_point_to_device(allocation.rectangle.min);
         let tile = AtlasTile {
             texture_id: self.id,
             tile_id: allocation.id.into(),
             bounds: Bounds {
-                origin: etagere_point_to_device(allocation.rectangle.min),
+                origin: Point {
+                    x: DevicePixels(alloc_origin.x.0 + padding),
+                    y: DevicePixels(alloc_origin.y.0 + padding),
+                },
                 size,
             },
-            padding: 0,
+            padding: padding as u32,
         };
         self.live_atlas_keys += 1;
         Some(tile)
@@ -343,6 +359,7 @@ impl DirectXAtlasTexture {
         &self,
         device_context: &ID3D11DeviceContext,
         bounds: Bounds<DevicePixels>,
+        padding: u32,
         bytes: &[u8],
     ) {
         // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
@@ -350,8 +367,11 @@ impl DirectXAtlasTexture {
         // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
         // out instead. This is a first-insert path rather than a per-frame one, so the check is
         // effectively free.
-        let row_bytes = bounds.size.width.to_bytes(self.bytes_per_pixel as u8) as usize;
-        let expected = row_bytes * bounds.size.height.0.max(0) as usize;
+        let bpp = self.bytes_per_pixel as usize;
+        let width = bounds.size.width.0.max(0) as usize;
+        let height = bounds.size.height.0.max(0) as usize;
+        let row_bytes = width * bpp;
+        let expected = row_bytes * height;
         if bytes.len() < expected {
             log::error!(
                 "DirectXAtlasTexture::upload: source slice is {} bytes but the {}x{} region \
@@ -363,20 +383,43 @@ impl DirectXAtlasTexture {
             );
             return;
         }
+        let pad = padding as i32;
+        if pad == 0 {
+            unsafe {
+                device_context.UpdateSubresource(
+                    &self.texture,
+                    0,
+                    Some(&D3D11_BOX {
+                        left: bounds.left().0 as u32,
+                        top: bounds.top().0 as u32,
+                        front: 0,
+                        right: bounds.right().0 as u32,
+                        bottom: bounds.bottom().0 as u32,
+                        back: 1,
+                    }),
+                    bytes.as_ptr() as _,
+                    row_bytes as u32,
+                    0,
+                );
+            }
+            return;
+        }
+        let padded = pad_tile_bytes(width, height, bpp, padding as usize, bytes);
+        let padded_row_bytes = (width + 2 * padding as usize) * bpp;
         unsafe {
             device_context.UpdateSubresource(
                 &self.texture,
                 0,
                 Some(&D3D11_BOX {
-                    left: bounds.left().0 as u32,
-                    top: bounds.top().0 as u32,
+                    left: (bounds.left().0 - pad) as u32,
+                    top: (bounds.top().0 - pad) as u32,
                     front: 0,
-                    right: bounds.right().0 as u32,
-                    bottom: bounds.bottom().0 as u32,
+                    right: (bounds.right().0 + pad) as u32,
+                    bottom: (bounds.bottom().0 + pad) as u32,
                     back: 1,
                 }),
-                bytes.as_ptr() as _,
-                bounds.size.width.to_bytes(self.bytes_per_pixel as u8),
+                padded.as_ptr() as _,
+                padded_row_bytes as u32,
                 0,
             );
         }
@@ -389,6 +432,27 @@ impl DirectXAtlasTexture {
     fn is_unreferenced(&mut self) -> bool {
         self.live_atlas_keys == 0
     }
+}
+
+fn pad_tile_bytes(
+    width: usize,
+    height: usize,
+    bytes_per_pixel: usize,
+    padding: usize,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let row_bytes = width * bytes_per_pixel;
+    let padded_width = width + 2 * padding;
+    let padded_height = height + 2 * padding;
+    let padded_row_bytes = padded_width * bytes_per_pixel;
+    let mut padded = vec![0u8; padded_row_bytes * padded_height];
+    for row in 0..height {
+        let src_start = row * row_bytes;
+        let dst_start = (row + padding) * padded_row_bytes + padding * bytes_per_pixel;
+        padded[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&bytes[src_start..src_start + row_bytes]);
+    }
+    padded
 }
 
 fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
@@ -536,5 +600,54 @@ mod tests {
         if replacement.texture_id == keeper_tile.texture_id {
             assert_ne!(replacement.bounds.origin, keeper_tile.bounds.origin);
         }
+    }
+
+    #[test]
+    fn test_packed_tiles_have_one_pixel_gutter_and_dedicated_tiles_do_not() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let small = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let tile_a = insert_tile(&atlas, make_image_key(10), small);
+        let tile_b = insert_tile(&atlas, make_image_key(11), small);
+
+        assert_eq!(tile_a.padding, 1);
+        assert_eq!(tile_b.padding, 1);
+        assert_eq!(tile_a.texture_id, tile_b.texture_id);
+        assert!(tile_a.bounds.origin.x.0 >= 1 && tile_a.bounds.origin.y.0 >= 1);
+        // Inner bounds of adjacent tiles on the same page must be separated by at least 2px
+        // (1px zeroed gutter on each tile).
+        let x_gap = (tile_b.bounds.left().0 - tile_a.bounds.right().0)
+            .max(tile_a.bounds.left().0 - tile_b.bounds.right().0);
+        let y_gap = (tile_b.bounds.top().0 - tile_a.bounds.bottom().0)
+            .max(tile_a.bounds.top().0 - tile_b.bounds.bottom().0);
+        assert!(x_gap >= 2 || y_gap >= 2);
+
+        let large = Size {
+            width: DevicePixels(600),
+            height: DevicePixels(600),
+        };
+        let dedicated_tile = insert_tile(&atlas, make_image_key(12), large);
+        assert_eq!(dedicated_tile.padding, 0);
+        assert_eq!(dedicated_tile.bounds.origin, Point::default());
+    }
+
+    #[test]
+    fn test_pad_tile_bytes_zeroes_border() {
+        let src = [1u8, 2, 3, 4];
+        let padded = pad_tile_bytes(2, 2, 1, 1, &src);
+        assert_eq!(
+            padded,
+            vec![
+                0, 0, 0, 0, // top gutter
+                0, 1, 2, 0, // row 0
+                0, 3, 4, 0, // row 1
+                0, 0, 0, 0, // bottom gutter
+            ]
+        );
     }
 }

@@ -22,6 +22,9 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+/// 1px transparent gutter around packed atlas tiles to prevent bilinear
+/// filtering from bleeding texels across neighboring tiles.
+const PACKED_TILE_PADDING: i32 = 1;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -352,7 +355,7 @@ impl AtlasBackend for WgpuAtlasTextures {
         let tile = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
-        self.upload_texture(tile.texture_id, tile.tile_id, tile.bounds, bytes);
+        self.upload_texture(tile.texture_id, tile.tile_id, tile.bounds, tile.padding, bytes);
         Ok(tile)
     }
 
@@ -509,16 +512,47 @@ impl WgpuAtlasTextures {
         id: AtlasTextureId,
         tile_id: TileId,
         bounds: Bounds<DevicePixels>,
+        padding: u32,
         bytes: &[u8],
     ) {
-        let data = self
+        let (swizzled, bpp) = self
             .storage
             .get(id)
-            .map(|texture| swizzle_upload_data(bytes, texture.format).into_owned())
-            .unwrap_or_else(|| bytes.to_vec());
+            .map(|texture| {
+                (
+                    swizzle_upload_data(bytes, texture.format),
+                    texture.bytes_per_pixel() as usize,
+                )
+            })
+            .unwrap_or_else(|| (Cow::Borrowed(bytes), 4));
 
-        self.pending_uploads
-            .insert((id, tile_id.0), PendingUpload { bounds, data });
+        let (upload_bounds, data) = if padding == 0 {
+            (bounds, swizzled.into_owned())
+        } else {
+            let pad = padding as i32;
+            let width = bounds.size.width.0.max(0) as usize;
+            let height = bounds.size.height.0.max(0) as usize;
+            let padded = pad_tile_bytes(width, height, bpp, padding as usize, &swizzled);
+            let upload_bounds = Bounds {
+                origin: Point {
+                    x: DevicePixels(bounds.origin.x.0 - pad),
+                    y: DevicePixels(bounds.origin.y.0 - pad),
+                },
+                size: Size {
+                    width: DevicePixels(bounds.size.width.0 + pad * 2),
+                    height: DevicePixels(bounds.size.height.0 + pad * 2),
+                },
+            };
+            (upload_bounds, padded)
+        };
+
+        self.pending_uploads.insert(
+            (id, tile_id.0),
+            PendingUpload {
+                bounds: upload_bounds,
+                data,
+            },
+        );
     }
 
     fn flush_uploads(&mut self) {
@@ -623,13 +657,26 @@ impl WgpuAtlasTexture {
         if !self.dedicated && self.live_atlas_keys >= MAX_PACKED_TILES_PER_TEXTURE {
             return None;
         }
-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
+        let padding = if self.dedicated {
+            0
+        } else {
+            PACKED_TILE_PADDING
+        };
+        let padded_size = Size {
+            width: DevicePixels(size.width.0 + padding * 2),
+            height: DevicePixels(size.height.0 + padding * 2),
+        };
+        let allocation = self.allocator.allocate(device_size_to_etagere(padded_size))?;
+        let alloc_origin = etagere_point_to_device(allocation.rectangle.min);
         let tile = AtlasTile {
             texture_id: self.id,
             tile_id: allocation.id.into(),
-            padding: 0,
+            padding: padding as u32,
             bounds: Bounds {
-                origin: etagere_point_to_device(allocation.rectangle.min),
+                origin: Point {
+                    x: DevicePixels(alloc_origin.x.0 + padding),
+                    y: DevicePixels(alloc_origin.y.0 + padding),
+                },
                 size,
             },
         };
@@ -652,6 +699,27 @@ impl WgpuAtlasTexture {
     fn is_unreferenced(&self) -> bool {
         self.live_atlas_keys == 0
     }
+}
+
+fn pad_tile_bytes(
+    width: usize,
+    height: usize,
+    bytes_per_pixel: usize,
+    padding: usize,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let row_bytes = width * bytes_per_pixel;
+    let padded_width = width + 2 * padding;
+    let padded_height = height + 2 * padding;
+    let padded_row_bytes = padded_width * bytes_per_pixel;
+    let mut padded = vec![0u8; padded_row_bytes * padded_height];
+    for row in 0..height {
+        let src_start = row * row_bytes;
+        let dst_start = (row + padding) * padded_row_bytes + padding * bytes_per_pixel;
+        padded[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&bytes[src_start..src_start + row_bytes]);
+    }
+    padded
 }
 
 fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {
@@ -1088,6 +1156,156 @@ mod tests {
         atlas.clear();
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn packed_tiles_have_one_pixel_gutter_and_dedicated_tiles_do_not() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let small = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let small_bytes = vec![255u8; 16 * 16 * 4];
+        let tile_a = atlas
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(1),
+                    frame_index: 0,
+                }),
+                &mut || Ok(Some((small, Cow::Borrowed(&small_bytes)))),
+            )?
+            .context("tile_a should allocate")?;
+        let tile_b = atlas
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(2),
+                    frame_index: 0,
+                }),
+                &mut || Ok(Some((small, Cow::Borrowed(&small_bytes)))),
+            )?
+            .context("tile_b should allocate")?;
+
+        assert_eq!(tile_a.padding, 1);
+        assert_eq!(tile_b.padding, 1);
+        assert_eq!(tile_a.texture_id, tile_b.texture_id);
+        assert!(tile_a.bounds.origin.x.0 >= 1 && tile_a.bounds.origin.y.0 >= 1);
+        let x_gap = (tile_b.bounds.left().0 - tile_a.bounds.right().0)
+            .max(tile_a.bounds.left().0 - tile_b.bounds.right().0);
+        let y_gap = (tile_b.bounds.top().0 - tile_a.bounds.bottom().0)
+            .max(tile_a.bounds.top().0 - tile_b.bounds.bottom().0);
+        assert!(x_gap >= 2 || y_gap >= 2);
+
+        let large = Size {
+            width: DevicePixels(600),
+            height: DevicePixels(600),
+        };
+        let large_bytes = vec![255u8; 600 * 600 * 4];
+        let dedicated_tile = atlas
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(3),
+                    frame_index: 0,
+                }),
+                &mut || Ok(Some((large, Cow::Borrowed(&large_bytes)))),
+            )?
+            .context("dedicated tile should allocate")?;
+        assert_eq!(dedicated_tile.padding, 0);
+        assert_eq!(dedicated_tile.bounds.origin, Point::default());
+        Ok(())
+    }
+
+    #[test]
+    fn pad_tile_bytes_zeroes_border() {
+        let src = [1u8, 2, 3, 4];
+        let padded = pad_tile_bytes(2, 2, 1, 1, &src);
+        assert_eq!(
+            padded,
+            vec![
+                0, 0, 0, 0, // top gutter
+                0, 1, 2, 0, // row 0
+                0, 3, 4, 0, // row 1
+                0, 0, 0, 0, // bottom gutter
+            ]
+        );
+    }
+
+    #[test]
+    fn reused_slot_upload_zeroes_one_pixel_gutter() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let size = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let bright = vec![255u8; 16 * 16 * 4];
+        let keeper_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(100),
+            frame_index: 0,
+        });
+        let temp_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(101),
+            frame_index: 0,
+        });
+        let reused_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(102),
+            frame_index: 0,
+        });
+
+        let _keeper = atlas
+            .get_or_insert_with(keeper_key, &mut || Ok(Some((size, Cow::Borrowed(&bright)))))?
+            .context("keeper should allocate")?;
+        let temp = atlas
+            .get_or_insert_with(temp_key.clone(), &mut || {
+                Ok(Some((size, Cow::Borrowed(&bright))))
+            })?
+            .context("temp should allocate")?;
+        atlas.before_frame();
+
+        atlas.remove(&temp_key);
+        let reused = atlas
+            .get_or_insert_with(reused_key, &mut || Ok(Some((size, Cow::Borrowed(&bright)))))?
+            .context("reused should allocate")?;
+        assert_eq!(reused.texture_id, temp.texture_id);
+        assert_eq!(reused.padding, 1);
+
+        let lock = atlas.state.lock();
+        let upload = lock
+            .backend
+            .pending_uploads
+            .get(&(reused.texture_id, reused.tile_id.0))
+            .context("pending upload for reused tile should exist")?;
+        assert_eq!(
+            upload.bounds,
+            Bounds {
+                origin: Point {
+                    x: DevicePixels(reused.bounds.origin.x.0 - 1),
+                    y: DevicePixels(reused.bounds.origin.y.0 - 1),
+                },
+                size: Size {
+                    width: DevicePixels(18),
+                    height: DevicePixels(18),
+                },
+            }
+        );
+        let bpp = 4usize;
+        let stride = 18 * bpp;
+        // Top and bottom gutter rows must be all zeros.
+        assert!(upload.data[0..stride].iter().all(|&b| b == 0));
+        assert!(upload.data[17 * stride..18 * stride].iter().all(|&b| b == 0));
+        // Left and right gutter columns on interior rows must be all zeros.
+        for row in 1..17 {
+            let row_start = row * stride;
+            assert!(upload.data[row_start..row_start + bpp].iter().all(|&b| b == 0));
+            assert!(
+                upload.data[row_start + 17 * bpp..row_start + 18 * bpp]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
         Ok(())
     }
 }
